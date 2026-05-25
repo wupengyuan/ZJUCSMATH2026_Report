@@ -57,6 +57,8 @@ policy:
   n_action_steps: ${n_action_steps}
   n_obs_steps: ${n_obs_steps}
   num_inference_steps: 100
+  use_flow_matching: False
+  flow_time_scale: ${policy.noise_scheduler.num_train_timesteps}
   obs_as_cond: ${obs_as_cond}
   pred_action_steps_only: ${pred_action_steps_only}
 

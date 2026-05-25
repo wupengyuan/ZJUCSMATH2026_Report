@@ -28,6 +28,8 @@ class DiffusionTransformerHybridImagePolicy(BaseImagePolicy):
             n_action_steps, 
             n_obs_steps,
             num_inference_steps=None,
+            use_flow_matching=False,
+            flow_time_scale=None,
             # image
             crop_shape=(76, 76),
             obs_encoder_group_norm=False,
@@ -174,11 +176,15 @@ class DiffusionTransformerHybridImagePolicy(BaseImagePolicy):
         self.n_obs_steps = n_obs_steps
         self.obs_as_cond = obs_as_cond
         self.pred_action_steps_only = pred_action_steps_only
+        self.use_flow_matching = use_flow_matching
         self.kwargs = kwargs
 
         if num_inference_steps is None:
             num_inference_steps = noise_scheduler.config.num_train_timesteps
         self.num_inference_steps = num_inference_steps
+        if flow_time_scale is None:
+            flow_time_scale = noise_scheduler.config.num_train_timesteps
+        self.flow_time_scale = flow_time_scale
     
     # ========= inference  ============
     def conditional_sample(self, 
@@ -216,6 +222,36 @@ class DiffusionTransformerHybridImagePolicy(BaseImagePolicy):
         # finally make sure conditioning is enforced
         trajectory[condition_mask] = condition_data[condition_mask]        
 
+        return trajectory
+
+    def flow_matching_sample(self,
+            condition_data, condition_mask,
+            cond=None, generator=None):
+        model = self.model
+
+        trajectory = torch.randn(
+            size=condition_data.shape,
+            dtype=condition_data.dtype,
+            device=condition_data.device,
+            generator=generator)
+
+        n_steps = self.num_inference_steps
+        dt = 1.0 / n_steps
+        batch_size = trajectory.shape[0]
+
+        for i in range(n_steps):
+            trajectory[condition_mask] = condition_data[condition_mask]
+
+            t = torch.full(
+                (batch_size,),
+                (i + 0.5) / n_steps,
+                device=trajectory.device,
+                dtype=trajectory.dtype)
+            model_t = t * self.flow_time_scale
+            velocity = model(trajectory, model_t, cond)
+            trajectory = trajectory + dt * velocity
+
+        trajectory[condition_mask] = condition_data[condition_mask]
         return trajectory
 
 
@@ -265,11 +301,17 @@ class DiffusionTransformerHybridImagePolicy(BaseImagePolicy):
             cond_mask[:,:To,Da:] = True
 
         # run sampling
-        nsample = self.conditional_sample(
-            cond_data, 
-            cond_mask,
-            cond=cond,
-            **self.kwargs)
+        if self.use_flow_matching:
+            nsample = self.flow_matching_sample(
+                cond_data,
+                cond_mask,
+                cond=cond)
+        else:
+            nsample = self.conditional_sample(
+                cond_data,
+                cond_mask,
+                cond=cond,
+                **self.kwargs)
         
         # unnormalize prediction
         naction_pred = nsample[...,:Da]
@@ -348,35 +390,43 @@ class DiffusionTransformerHybridImagePolicy(BaseImagePolicy):
         else:
             condition_mask = self.mask_generator(trajectory.shape)
 
-        # Sample noise that we'll add to the images
-        noise = torch.randn(trajectory.shape, device=trajectory.device)
         bsz = trajectory.shape[0]
-        # Sample a random timestep for each image
-        timesteps = torch.randint(
-            0, self.noise_scheduler.config.num_train_timesteps, 
-            (bsz,), device=trajectory.device
-        ).long()
-        # Add noise to the clean images according to the noise magnitude at each timestep
-        # (this is the forward diffusion process)
-        noisy_trajectory = self.noise_scheduler.add_noise(
-            trajectory, noise, timesteps)
 
         # compute loss mask
         loss_mask = ~condition_mask
 
-        # apply conditioning
-        noisy_trajectory[condition_mask] = trajectory[condition_mask]
-        
-        # Predict the noise residual
-        pred = self.model(noisy_trajectory, timesteps, cond)
-
-        pred_type = self.noise_scheduler.config.prediction_type 
-        if pred_type == 'epsilon':
-            target = noise
-        elif pred_type == 'sample':
-            target = trajectory
+        if self.use_flow_matching:
+            x1 = trajectory
+            x0 = torch.randn_like(x1)
+            t = torch.rand((bsz,), device=trajectory.device, dtype=trajectory.dtype)
+            t_view = t.reshape(bsz, *([1] * (trajectory.ndim - 1)))
+            noisy_trajectory = (1 - t_view) * x0 + t_view * x1
+            target = x1 - x0
+            noisy_trajectory[condition_mask] = trajectory[condition_mask]
+            model_t = t * self.flow_time_scale
+            pred = self.model(noisy_trajectory, model_t, cond)
         else:
-            raise ValueError(f"Unsupported prediction type {pred_type}")
+            # Sample noise that we'll add to the trajectory.
+            noise = torch.randn(trajectory.shape, device=trajectory.device)
+            # Sample a random timestep for each trajectory.
+            timesteps = torch.randint(
+                0, self.noise_scheduler.config.num_train_timesteps,
+                (bsz,), device=trajectory.device
+            ).long()
+            # Add noise according to the DDPM forward process.
+            noisy_trajectory = self.noise_scheduler.add_noise(
+                trajectory, noise, timesteps)
+            noisy_trajectory[condition_mask] = trajectory[condition_mask]
+
+            pred = self.model(noisy_trajectory, timesteps, cond)
+
+            pred_type = self.noise_scheduler.config.prediction_type
+            if pred_type == 'epsilon':
+                target = noise
+            elif pred_type == 'sample':
+                target = trajectory
+            else:
+                raise ValueError(f"Unsupported prediction type {pred_type}")
 
         loss = F.mse_loss(pred, target, reduction='none')
         loss = loss * loss_mask.type(loss.dtype)
